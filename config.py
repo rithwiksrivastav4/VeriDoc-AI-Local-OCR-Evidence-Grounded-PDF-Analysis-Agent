@@ -10,8 +10,8 @@ class AppConfig:
 
     ollama_host: str = os.getenv("OLLAMA_HOST", "http://localhost:11434")
     ollama_model: str = os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
-    ollama_num_ctx: int = int(os.getenv("OLLAMA_NUM_CTX", "8192"))
-    ollama_timeout: float = float(os.getenv("OLLAMA_TIMEOUT", "120.0"))
+    ollama_num_ctx: int = int(os.getenv("OLLAMA_NUM_CTX", "6144"))
+    ollama_timeout: float = float(os.getenv("OLLAMA_TIMEOUT", "300.0"))
     embedding_model: str = os.getenv("EMBEDDING_MODEL", "all-MiniLM-L6-v2")
     ocr_dpi: int = int(os.getenv("OCR_DPI", "300"))
     ocr_lang: str = os.getenv("OCR_LANG", "eng")

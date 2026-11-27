@@ -3,6 +3,7 @@
 import json
 import logging
 
+import httpx
 from ollama import Client, ResponseError
 from pydantic import ValidationError
 
@@ -23,6 +24,10 @@ class OllamaUnavailableError(OllamaServiceError):
 
 class OllamaModelNotFoundError(OllamaServiceError):
     """Raised when the configured local LLM model has not been pulled in Ollama."""
+
+
+class OllamaTimeoutError(OllamaServiceError):
+    """Raised when an Ollama inference request exceeds the configured timeout."""
 
 
 _EXTRACTION_SYSTEM_PROMPT = """
@@ -127,7 +132,7 @@ def _chat_structured(
                     {"role": "user", "content": serialized},
                 ],
                 format=schema_cls.model_json_schema(),
-                options={"temperature": 0, "num_ctx": num_ctx},
+                options={"temperature": 0, "num_ctx": num_ctx, "num_predict": 2048},
             )
         except ResponseError as exc:
             err_msg = str(exc)
@@ -138,10 +143,19 @@ def _chat_structured(
                     f"Run 'ollama pull {model}' first."
                 ) from exc
             raise OllamaServiceError(f"Ollama returned an error: {err_msg}") from exc
-        except Exception as exc:
+        except httpx.TimeoutException as exc:
+            raise OllamaTimeoutError(
+                f"Ollama timed out waiting for model '{model}' ({type(exc).__name__}). "
+                "Try a smaller batch size or increase OLLAMA_TIMEOUT."
+            ) from exc
+        except (httpx.ConnectError, ConnectionError, OSError) as exc:
             raise OllamaUnavailableError(
                 f"Cannot connect to Ollama at {host}. "
                 "Ensure 'ollama serve' is running."
+            ) from exc
+        except Exception as exc:
+            raise OllamaServiceError(
+                f"Ollama request failed ({type(exc).__name__}): {exc}"
             ) from exc
 
         content = getattr(getattr(response, "message", None), "content", None)

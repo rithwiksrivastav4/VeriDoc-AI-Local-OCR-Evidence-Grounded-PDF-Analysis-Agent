@@ -8,7 +8,13 @@ import time
 from config import CONFIG, AppConfig
 from src.chunker import create_chunks
 from src.document_analyzer import classify_chunks
-from src.llm_service import consolidate_report, extract_information
+from src.llm_service import (
+    OllamaModelNotFoundError,
+    OllamaServiceError,
+    OllamaUnavailableError,
+    consolidate_report,
+    extract_information,
+)
 from src.pdf_processor import extract_pdf
 from src.report_generator import generate_report
 from src.schemas import ProjectReport
@@ -89,27 +95,71 @@ def analyze_document(
     timings["chunking_and_classification"] = round(time.perf_counter() - t1, 3)
 
     t2 = time.perf_counter()
-    update("Extracting structured project information via local Ollama LLM...")
     report = ProjectReport()
     candidate_names: list[str] = []
+    batches = [
+        relevant_chunks[start : start + cfg.batch_size]
+        for start in range(0, len(relevant_chunks), cfg.batch_size)
+    ]
+    total_batches = len(batches)
 
-    for start in range(0, len(relevant_chunks), cfg.batch_size):
-        batch = relevant_chunks[start : start + cfg.batch_size]
-        partial = extract_information(
-            batch,
-            host=cfg.ollama_host,
-            model=cfg.ollama_model,
-            num_ctx=cfg.ollama_num_ctx,
-            timeout=cfg.ollama_timeout,
-        )
+    def _merge_partial(partial) -> None:
         if partial.project_name != "Not specified":
             candidate_names.append(partial.project_name)
             if report.project_name == "Not specified":
                 report.project_name = partial.project_name
         candidate_names.extend(partial.candidate_project_names)
-
         for section in _REPORT_SECTIONS:
             getattr(report, section).extend(getattr(partial, section))
+
+    for batch_idx, batch in enumerate(batches, start=1):
+        pages_in_batch = sorted({chunk["page_number"] for chunk in batch})
+        page_label = (
+            f"{pages_in_batch[0]}"
+            if len(pages_in_batch) == 1
+            else f"{pages_in_batch[0]}-{pages_in_batch[-1]}"
+        )
+        update(
+            f"Extracting structured project information via local Ollama LLM "
+            f"(batch {batch_idx}/{total_batches}, page(s) {page_label})..."
+        )
+        try:
+            partial = extract_information(
+                batch,
+                host=cfg.ollama_host,
+                model=cfg.ollama_model,
+                num_ctx=cfg.ollama_num_ctx,
+                timeout=cfg.ollama_timeout,
+            )
+            _merge_partial(partial)
+        except (OllamaUnavailableError, OllamaModelNotFoundError):
+            raise
+        except OllamaServiceError as batch_err:
+            if len(batch) == 1:
+                report.validation_warnings.append(
+                    f"Skipped page {batch[0]['page_number']} chunk due to LLM error: {batch_err}"
+                )
+                continue
+            for single_chunk in batch:
+                update(
+                    f"Retrying page {single_chunk['page_number']} individually "
+                    f"(batch {batch_idx}/{total_batches})..."
+                )
+                try:
+                    single_partial = extract_information(
+                        [single_chunk],
+                        host=cfg.ollama_host,
+                        model=cfg.ollama_model,
+                        num_ctx=cfg.ollama_num_ctx,
+                        timeout=cfg.ollama_timeout,
+                    )
+                    _merge_partial(single_partial)
+                except (OllamaUnavailableError, OllamaModelNotFoundError):
+                    raise
+                except OllamaServiceError as chunk_err:
+                    report.validation_warnings.append(
+                        f"Skipped page {single_chunk['page_number']} chunk after retry: {chunk_err}"
+                    )
     timings["llm_extraction"] = round(time.perf_counter() - t2, 3)
 
     t3 = time.perf_counter()

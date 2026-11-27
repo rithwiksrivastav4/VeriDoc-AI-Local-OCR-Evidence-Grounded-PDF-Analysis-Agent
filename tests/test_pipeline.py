@@ -4,6 +4,7 @@ from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 import pymupdf
 import pytest
 
@@ -16,7 +17,12 @@ from scripts.generate_samples import (
 from src.chunker import create_chunks
 from src.document_analyzer import classify_chunks
 from src.evaluation import character_error_rate, verify_docx_formatting, word_error_rate
-from src.llm_service import OllamaUnavailableError, check_ollama_health, extract_information
+from src.llm_service import (
+    OllamaTimeoutError,
+    OllamaUnavailableError,
+    check_ollama_health,
+    extract_information,
+)
 from src.pdf_processor import PDFProcessingError, extract_pdf
 from src.pipeline import analyze_document, process_document
 from src.report_generator import generate_report
@@ -408,3 +414,48 @@ def test_tc015_large_multipage_chunking_filtering_and_end_to_end_pipeline(tmp_pa
     assert report.project_name == "Enterprise Inventory Optimization Platform"
     assert len(pages) == 12
     assert word_file.getbuffer().nbytes > 0
+
+
+def test_ollama_timeout_distinct_from_connection_error():
+    """Timeouts raise OllamaTimeoutError instead of misreporting Ollama as unavailable."""
+    with patch("src.llm_service.Client") as mock_client_cls:
+        mock_client_cls.return_value.chat.side_effect = httpx.ReadTimeout("timed out")
+        with pytest.raises(OllamaTimeoutError, match="timed out"):
+            extract_information([{"page_number": 1, "text": "Project overview"}], timeout=5.0)
+
+
+def test_pipeline_splits_batch_on_timeout_error(tmp_path):
+    """Pipeline falls back to per-chunk retries when a multi-chunk batch times out."""
+    doc = pymupdf.open()
+    for idx in (1, 2):
+        page = doc.new_page()
+        page.insert_text((50, 72), f"Project Overview Page {idx}\nBuild modular system {idx}.")
+    pdf_path = tmp_path / "split.pdf"
+    doc.save(pdf_path)
+    doc.close()
+
+    def flaky_extract(batch, **_kwargs):
+        if len(batch) > 1:
+            raise OllamaTimeoutError("batch timed out")
+        page_num = batch[0]["page_number"]
+        if page_num == 1:
+            return ExtractionBatchOutput(
+                project_name="Project Overview Page 1",
+                project_overview=[
+                    ExtractedFact(
+                        content="Build modular system 1.",
+                        source_page=1,
+                        evidence="Build modular system 1.",
+                    )
+                ],
+            )
+        raise OllamaTimeoutError("chunk 2 timed out")
+
+    with (
+        patch("src.pipeline.extract_information", side_effect=flaky_extract),
+        patch("src.pipeline.consolidate_report", return_value=None),
+    ):
+        result = analyze_document(pdf_path.read_bytes(), config=AppConfig(batch_size=2))
+
+    assert len(result.report.project_overview) == 1
+    assert any("Skipped page 2 chunk" in w for w in result.report.validation_warnings)
