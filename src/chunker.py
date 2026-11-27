@@ -13,6 +13,7 @@ _KNOWN_HEADING_RE = re.compile(
 )
 
 
+
 def _is_heading(block: str) -> bool:
     """Detect whether a single-line block represents a section heading."""
     stripped = block.strip()
