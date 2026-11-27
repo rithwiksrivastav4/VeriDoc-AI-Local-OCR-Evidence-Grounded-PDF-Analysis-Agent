@@ -29,7 +29,22 @@ _IMPL_ACTIVITY_RE = re.compile(
 _YEAR_RE = re.compile(r"\b(?:19|20)\d{2}\b")
 _DURATION_SHAPE_RE = re.compile(
     r"\b(?:\d+(?:\.\d+)?(?:\s*[-–to]+\s*\d+(?:\.\d+)?)?|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*"
-    r"(?:day|days|week|weeks|month|months|year|years|hr|hrs|hour|hours|sprint|sprints|quarter|quarters)\b",
+    r"(?:calendar\s+)?(?:day|days|week|weeks|month|months|year|years|hr|hrs|hour|hours|sprint|sprints|quarter|quarters)\b",
+    re.IGNORECASE,
+)
+_DEADLINE_SHAPE_RE = re.compile(
+    r"(?:\b(?:19|20)\d{2}\b|\b\d{1,4}[-/]\d{1,2}[-/]\d{1,4}\b|"
+    r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|"
+    r"\b(?:day|week|month|quarter|phase)\s+\d+(?:\s*(?:and|,|-|to)\s*(?:day|week|month)?\s*\d+)*\b|"
+    r"\bQ[1-4]\s*(?:19|20)?\d{2}\b|"
+    r"\b(?:within\s+\d+\s+(?:calendar\s+)?(?:day|days|week|weeks|month|months)|"
+    r"upon\s+(?:contract\s+)?(?:signing|award|commencement|completion))\b)",
+    re.IGNORECASE,
+)
+_PAYMENT_OR_SCORING_RE = re.compile(
+    r"(?:%\s*payment|review\s+and\s+approvals\s+required|technical\s+compliance\s+score|"
+    r"criteria\s+for\s+selection|points\s*\|\s*total)",
     re.IGNORECASE,
 )
 _INJECTION_CUE_RE = re.compile(
@@ -163,6 +178,7 @@ def _value_supported_in_evidence(
     evidence: str,
     page_text: str = "",
     require_duration_shape: bool = False,
+    require_deadline_shape: bool = False,
 ) -> bool:
     """Check whether a timeline duration or deadline is supported by evidence or its matching line."""
     norm_val = normalize(value)
@@ -170,6 +186,8 @@ def _value_supported_in_evidence(
     if not norm_val or norm_val == "not specified":
         return True
     if require_duration_shape and not _DURATION_SHAPE_RE.search(value):
+        return False
+    if require_deadline_shape and not _DEADLINE_SHAPE_RE.search(value):
         return False
 
     # Build expanded context including the exact line(s) in page_text containing the evidence quote.
@@ -402,6 +420,9 @@ def validate_report(
         if _TENDER_NOISE_RE.search(f"{item.activity} {item.evidence}") and not _IMPL_ACTIVITY_RE.search(item.activity):
             filtered_tender_deadlines += 1
             continue
+        if _PAYMENT_OR_SCORING_RE.search(f"{item.activity} {item.evidence}"):
+            filtered_tender_deadlines += 1
+            continue
 
         for field in ("duration", "deadline"):
             value = getattr(item, field)
@@ -412,11 +433,22 @@ def validate_report(
                 item.evidence,
                 page_text=page_text,
                 require_duration_shape=(field == "duration"),
+                require_deadline_shape=(field == "deadline"),
             ):
                 setattr(item, field, "Not specified")
                 reset_temporal_fields += 1
 
         verified_timeline.append(item)
+
+    if any(
+        item.duration != "Not specified" or item.deadline != "Not specified"
+        for item in verified_timeline
+    ):
+        verified_timeline = [
+            item
+            for item in verified_timeline
+            if item.duration != "Not specified" or item.deadline != "Not specified"
+        ]
 
     report.implementation_timeline = verified_timeline
     report.conflicts.extend(_detect_timeline_conflicts(verified_timeline))
@@ -527,11 +559,20 @@ def validate_consolidated_summaries(
     ):
         if not getattr(verified_report, field):
             continue
-        bullets = [
-            line.strip()
-            for line in getattr(summaries, field, [])
-            if line and line.strip() and _safe_text(line)
-        ]
+        seen_bullets: set[str] = set()
+        bullets: list[str] = []
+        for raw_line in getattr(summaries, field, []):
+            line = (raw_line or "").strip()
+            norm_line = normalize(line)
+            if (
+                not line
+                or norm_line in {"not specified", "not specified.", "not specified in the document.", "none", "n/a"}
+                or not _safe_text(line)
+                or norm_line in seen_bullets
+            ):
+                continue
+            seen_bullets.add(norm_line)
+            bullets.append(line)
         if bullets:
             result[field] = "\n".join(bullets)
 

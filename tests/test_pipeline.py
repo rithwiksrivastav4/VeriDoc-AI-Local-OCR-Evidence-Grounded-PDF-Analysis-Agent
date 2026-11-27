@@ -34,7 +34,7 @@ from src.schemas import (
     TimelineItem,
 )
 from src.text_cleaner import clean_pages_with_stats
-from src.validator import deduplicate_report, validate_report
+from src.validator import deduplicate_report, validate_consolidated_summaries, validate_report
 
 
 def _build_pdf_bytes(builder, tmp_path: Path, name: str) -> bytes:
@@ -459,3 +459,73 @@ def test_pipeline_splits_batch_on_timeout_error(tmp_path):
 
     assert len(result.report.project_overview) == 1
     assert any("Skipped page 2 chunk" in w for w in result.report.validation_warnings)
+
+
+def test_timeline_rejects_non_temporal_deadlines_and_keeps_day_milestones():
+    """Organization names like 'MoHCC' reset to 'Not specified'; Day N milestones and durations stay."""
+    pages = [
+        {
+            "page_number": 8,
+            "text": (
+                "[TABLE]\n"
+                "| D-01 | Inception and Interface Agreement | Approved 28-day workplan | Day 3 |\n"
+                "| 1. Inception report | 0 | MoHCC |\n"
+                "[/TABLE]"
+            ),
+        }
+    ]
+    report = ProjectReport(
+        project_name="Not specified",
+        implementation_timeline=[
+            TimelineItem(
+                activity="Inception and Interface Agreement",
+                duration="Not specified",
+                deadline="Day 3",
+                source_page=8,
+                evidence="| D-01 | Inception and Interface Agreement | Approved 28-day workplan | Day 3 |",
+            ),
+            TimelineItem(
+                activity="Inception report",
+                duration="Not specified",
+                deadline="MoHCC",
+                source_page=8,
+                evidence="| 1. Inception report | 0 | MoHCC |",
+            ),
+        ],
+    )
+    validated = validate_report(report, pages)
+    assert len(validated.implementation_timeline) == 1
+    assert validated.implementation_timeline[0].activity == "Inception and Interface Agreement"
+    assert validated.implementation_timeline[0].deadline == "Day 3"
+
+
+def test_procurement_boilerplate_filtered_and_no_not_specified_bullets():
+    """Procurement scoring/CV chunks are filtered and 'Not specified' bullets are stripped."""
+    chunks = [
+        {
+            "chunk_id": 1,
+            "page_number": 16,
+            "heading_context": "Criteria for Selection of the Best Offer",
+            "text": "Technical Criteria | Points | Total\n1. Expertise of Firm | 210\nCombined scoring method 70%.",
+        },
+        {
+            "chunk_id": 2,
+            "page_number": 8,
+            "heading_context": "Expected Outputs and Deliverables",
+            "text": "[TABLE]\n| Deliverable ID | Deliverable | Timeline |\n| D-01 | Inception | Day 3 |\n[/TABLE]",
+        },
+    ]
+    classified = classify_chunks(chunks)
+    assert classified[0]["is_relevant"] is False
+    assert classified[1]["is_relevant"] is True
+
+    rep = ProjectReport(
+        project_objectives=[
+            ExtractedFact(content="Deliver KPI dashboards.", source_page=3, evidence="KPI dashboards")
+        ]
+    )
+    summaries = ConsolidatedSummaries(
+        project_objectives=["Not specified", "Deliver KPI dashboards.", "Deliver KPI dashboards."]
+    )
+    cleaned = validate_consolidated_summaries(summaries, rep)
+    assert cleaned["project_objectives"] == "Deliver KPI dashboards."

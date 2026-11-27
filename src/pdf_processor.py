@@ -37,29 +37,73 @@ def _is_text_corrupted(text: str) -> bool:
     return (readable / len(non_space)) < 0.45
 
 
-def _extract_tables_markdown(page: pymupdf.Page) -> tuple[str, int]:
-    """Extract structured tables from a PDF page into pipe-delimited [TABLE] blocks."""
+def _clean_table_matrix(matrix: list[list]) -> list[str]:
+    """Normalize table cells and drop entirely empty columns from merged PDF grids."""
+    normalized_rows: list[list[str]] = []
+    max_cols = 0
+    for row in matrix or []:
+        cells = [re.sub(r"\s+", " ", (cell or "")).strip() for cell in row]
+        if any(cells):
+            normalized_rows.append(cells)
+            max_cols = max(max_cols, len(cells))
+
+    if len(normalized_rows) < 2 or max_cols == 0:
+        return []
+
+    # Pad ragged rows and identify non-empty columns.
+    padded = [row + [""] * (max_cols - len(row)) for row in normalized_rows]
+    active_cols = [col for col in range(max_cols) if any(row[col] for row in padded)]
+    if not active_cols:
+        return []
+
+    return ["| " + " | ".join(row[col] for col in active_cols) + " |" for row in padded]
+
+
+def _extract_direct_text_and_tables(page: pymupdf.Page) -> tuple[str, int]:
+    """Extract non-table narrative text and structured [TABLE] blocks in reading order without duplication."""
     try:
         finder = page.find_tables()
     except Exception:
-        return "", 0
+        finder = None
 
     tables = getattr(finder, "tables", None) or []
-    rendered_tables: list[str] = []
+    table_items: list[tuple[float, pymupdf.Rect, str]] = []
     for table in tables:
         try:
             matrix = table.extract()
+            bbox = pymupdf.Rect(table.bbox)
         except Exception:
             continue
-        cleaned_rows: list[str] = []
-        for row in matrix or []:
-            cells = [re.sub(r"\s+", " ", (cell or "")).strip() for cell in row]
-            if any(cells):
-                cleaned_rows.append("| " + " | ".join(cells) + " |")
-        if len(cleaned_rows) >= 2:
-            rendered_tables.append("[TABLE]\n" + "\n".join(cleaned_rows) + "\n[/TABLE]")
+        cleaned_rows = _clean_table_matrix(matrix)
+        if cleaned_rows:
+            table_md = "[TABLE]\n" + "\n".join(cleaned_rows) + "\n[/TABLE]"
+            table_items.append((bbox.y0, bbox, table_md))
 
-    return "\n\n".join(rendered_tables), len(rendered_tables)
+    if not table_items:
+        return page.get_text("text", sort=True).strip(), 0
+
+    ordered_segments: list[tuple[float, str]] = []
+    for block in page.get_text("blocks", sort=True):
+        if len(block) < 7 or block[6] != 0:
+            continue
+        block_rect = pymupdf.Rect(block[:4])
+        block_area = max(1.0, block_rect.get_area())
+        inside_table = any(
+            (block_rect & tbl_bbox).get_area() / block_area >= 0.45
+            for _, tbl_bbox, _ in table_items
+        )
+        if inside_table:
+            continue
+        text = (block[4] or "").strip()
+        if text:
+            ordered_segments.append((block_rect.y0, text))
+
+    for y0, _, table_md in table_items:
+        ordered_segments.append((y0, table_md))
+
+    ordered_segments.sort(key=lambda item: item[0])
+    combined = "\n\n".join(seg for _, seg in ordered_segments).strip()
+    return combined, len(table_items)
 
 
 def _deskew_image(gray: np.ndarray) -> np.ndarray:
@@ -259,8 +303,7 @@ def extract_pdf(
 
         pages: list[dict] = []
         for index, page in enumerate(document):
-            direct_text = page.get_text("text", sort=True).strip()
-            tables_md, tables_detected = _extract_tables_markdown(page)
+            direct_text, tables_detected = _extract_direct_text_and_tables(page)
             corrupted = _is_text_corrupted(direct_text)
             page_warnings: list[str] = []
             ocr_confidence: float | None = None
@@ -284,9 +327,6 @@ def extract_pdf(
             else:
                 final_text = direct_text
                 method = "Direct Text Extraction"
-
-            if tables_md:
-                final_text = f"{final_text}\n\n{tables_md}".strip()
 
             pages.append(
                 {

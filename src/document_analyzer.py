@@ -26,13 +26,29 @@ CATEGORIES: dict[str, str] = {
 
 BOILERPLATE_DESCRIPTION = (
     "Legal disclaimer, company street address, bank account invoice billing terms, "
-    "signature block, copyright notice, confidentiality boilerplate, and marketing fluff"
+    "key personnel CV qualifications, tender evaluation scoring rubrics, bid payment schedules, "
+    "supplier registration instructions, signature block, and marketing fluff"
 )
 
 _HIGH_SIGNAL_KEYWORDS_RE = re.compile(
     r"\b(?:project|overview|scope|objective|goal|deliverable|methodology|architecture|"
     r"timeline|schedule|milestone|duration|deadline|phase|sprint|week|month|year|"
     r"requirement|module|platform|system|technology|stack|api|database|testing)\b",
+    re.IGNORECASE,
+)
+
+_PROCUREMENT_ADMIN_RE = re.compile(
+    r"(?:educational\s+qualification|key\s+personnel|supporting\s+personnel|curriculum\s+vitae|"
+    r"criteria\s+for\s+selection|technical\s+criteria\s*\|\s*points|combined\s+scoring\s+method|"
+    r"%\s*payment|scope\s+of\s+bid\s+price|schedule\s+of\s+payments|supplier\s+portal\s+system|"
+    r"tax\s+clearance\s+certificate|annex\s+[ivx]+\s+template|reputation\s+of\s+organization)",
+    re.IGNORECASE,
+)
+
+_CORE_TECHNICAL_DELIVERABLE_RE = re.compile(
+    r"(?:expected\s+outputs\s+and\s+deliverables|deliverable\s+id|\bD-\d+\b|"
+    r"functional\s+requirements|\bFR-\d+\b|technical\s+requirements|\bTR-\d+\b|"
+    r"terms\s+of\s+reference|scope\s+of\s+work|specific\s+objectives|proposed\s+methodology)",
     re.IGNORECASE,
 )
 
@@ -92,6 +108,9 @@ def _should_keep_chunk(
     relevance_threshold: float,
 ) -> tuple[bool, str]:
     """Decide whether a chunk carries relevant project information or noise/boilerplate."""
+    if _PROCUREMENT_ADMIN_RE.search(text) and not _CORE_TECHNICAL_DELIVERABLE_RE.search(text):
+        return False, "Procurement evaluation, CV qualification, or bid payment boilerplate"
+
     if "[TABLE]" in text or _HIGH_SIGNAL_KEYWORDS_RE.search(text):
         return True, ""
 
