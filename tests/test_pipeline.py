@@ -34,7 +34,12 @@ from src.schemas import (
     TimelineItem,
 )
 from src.text_cleaner import clean_pages_with_stats
-from src.validator import deduplicate_report, validate_consolidated_summaries, validate_report
+from src.validator import (
+    deduplicate_report,
+    recover_missing_schedule_rows,
+    validate_consolidated_summaries,
+    validate_report,
+)
 
 
 def _build_pdf_bytes(builder, tmp_path: Path, name: str) -> bytes:
@@ -522,10 +527,72 @@ def test_procurement_boilerplate_filtered_and_no_not_specified_bullets():
     rep = ProjectReport(
         project_objectives=[
             ExtractedFact(content="Deliver KPI dashboards.", source_page=3, evidence="KPI dashboards")
-        ]
+        ],
+        proposed_methodology=[
+            ExtractedFact(content="Use containerized microservices and CI/CD.", source_page=4, evidence="containerized")
+        ],
     )
     summaries = ConsolidatedSummaries(
-        project_objectives=["Not specified", "Deliver KPI dashboards.", "Deliver KPI dashboards."]
+        project_objectives=["Not specified", "Deliver KPI dashboards.", "Deliver KPI dashboards."],
+        proposed_methodology=["Deliver KPI dashboards."],
     )
     cleaned = validate_consolidated_summaries(summaries, rep)
     assert cleaned["project_objectives"] == "Deliver KPI dashboards."
+    assert cleaned["proposed_methodology"] == "Use containerized microservices and CI/CD."
+
+
+def test_multipage_deliverable_table_backfill_and_recovery():
+    """Recover explicit Day N milestones from truncated evidence and continuation table pages."""
+    pages = [
+        {
+            "page_number": 4,
+            "text": "6. Security and Access Control\nApply RBAC and encryption.",
+        },
+        {
+            "page_number": 8,
+            "text": (
+                "[TABLE]\n"
+                "| Deliverable ID | Deliverable | Description | Timeline |\n"
+                "| D-01 | Inception Agreement | Approved 28-day workplan | Day 3 |\n"
+                "[/TABLE]"
+            ),
+        },
+        {
+            "page_number": 9,
+            "text": (
+                "[TABLE]\n"
+                "| D-05 | BI Dashboards and Reports | Starter dashboards | Day 21 |\n"
+                "| D-06 | Security and Access Control | Configured RBAC | Day 22 |\n"
+                "[/TABLE]"
+            ),
+        },
+    ]
+    report = ProjectReport(
+        project_name="Not specified",
+        implementation_timeline=[
+            TimelineItem(
+                activity="Security and Access Control",
+                duration="Not specified",
+                deadline="Not specified",
+                source_page=4,
+                evidence="Security and Access Control",
+            ),
+            TimelineItem(
+                activity="D-05",
+                duration="Not specified",
+                deadline="Not specified",
+                source_page=9,
+                evidence="D-05 | BI Dashboards and Reports | Starter dashboards",
+            ),
+        ],
+    )
+    validated = validate_report(report, pages)
+    validated = recover_missing_schedule_rows(validated, pages)
+    by_act = {item.activity: item for item in validated.implementation_timeline}
+    assert "D-05: BI Dashboards and Reports" in by_act
+    assert by_act["D-05: BI Dashboards and Reports"].deadline == "Day 21"
+    assert "D-01: Inception Agreement" in by_act
+    assert by_act["D-01: Inception Agreement"].deadline == "Day 3"
+    assert "D-06: Security and Access Control" in by_act
+    assert by_act["D-06: Security and Access Control"].deadline == "Day 22"
+    assert "Security and Access Control" not in by_act

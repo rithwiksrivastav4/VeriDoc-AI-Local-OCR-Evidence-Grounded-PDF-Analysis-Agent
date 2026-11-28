@@ -56,7 +56,17 @@ def _clean_table_matrix(matrix: list[list]) -> list[str]:
     if not active_cols:
         return []
 
-    return ["| " + " | ".join(row[col] for col in active_cols) + " |" for row in padded]
+    compact_rows = [[row[col] for col in active_cols] for row in padded]
+    # Handle misaligned PDF grid spans where every row has the same non-empty cell count.
+    header_non_empty = [cell for cell in compact_rows[0] if cell]
+    if (
+        len(header_non_empty) >= 2
+        and len(header_non_empty) < len(active_cols)
+        and all(len([c for c in r if c]) == len(header_non_empty) for r in compact_rows[1:])
+    ):
+        compact_rows = [[cell for cell in row if cell] for row in compact_rows]
+
+    return ["| " + " | ".join(row) + " |" for row in compact_rows]
 
 
 def _extract_direct_text_and_tables(page: pymupdf.Page) -> tuple[str, int]:

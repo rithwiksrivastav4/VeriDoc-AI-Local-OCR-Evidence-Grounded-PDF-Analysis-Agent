@@ -21,6 +21,7 @@ from src.schemas import ProjectReport
 from src.text_cleaner import clean_pages_with_stats
 from src.validator import (
     deduplicate_report,
+    recover_missing_schedule_rows,
     validate_consolidated_summaries,
     validate_report,
 )
@@ -165,6 +166,7 @@ def analyze_document(
     t3 = time.perf_counter()
     update("Validating source evidence, dates, and resolving conflicts...")
     report = validate_report(report, pages, candidate_names=candidate_names)
+    report = recover_missing_schedule_rows(report, pages)
     report = deduplicate_report(report, semantic_threshold=cfg.semantic_dedup_threshold)
 
     update("Consolidating concise section summaries...")

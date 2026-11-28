@@ -37,18 +37,27 @@ _HIGH_SIGNAL_KEYWORDS_RE = re.compile(
     re.IGNORECASE,
 )
 
+_HARD_PROCUREMENT_RE = re.compile(
+    r"(?:criteria\s+for\s+selection|technical\s+criteria|combined\s+scoring\s+method|"
+    r"financial\s+criteria\s+weight|management\s+structure\s+and\s+key\s+personnel|"
+    r"expertise\s+of\s+firm|educational\s+qualification|supporting\s+personnel|"
+    r"key\s+personnel\s*\|\s*educational|%\s*payment|schedule\s+of\s+payments|"
+    r"supplier\s+portal\s+system|annex(?:es)?\s+to\s+the\s+tor)",
+    re.IGNORECASE,
+)
+
 _PROCUREMENT_ADMIN_RE = re.compile(
-    r"(?:educational\s+qualification|key\s+personnel|supporting\s+personnel|curriculum\s+vitae|"
-    r"criteria\s+for\s+selection|technical\s+criteria\s*\|\s*points|combined\s+scoring\s+method|"
-    r"%\s*payment|scope\s+of\s+bid\s+price|schedule\s+of\s+payments|supplier\s+portal\s+system|"
-    r"tax\s+clearance\s+certificate|annex\s+[ivx]+\s+template|reputation\s+of\s+organization)",
+    r"(?:key\s+personnel|curriculum\s+vitae|language\s+qualifications?|english\s+profi?ciency|"
+    r"bachelor['’]?s\s+degree|master['’]?s\s+degree|minimum\s+\d+\s+years['’]?\s+experience|"
+    r"at\s+least\s+\d+\s+projects|scope\s+of\s+bid\s+price|tax\s+clearance\s+certificate|"
+    r"annex\s+[ivx]+\s+template|reputation\s+of\s+organization)",
     re.IGNORECASE,
 )
 
 _CORE_TECHNICAL_DELIVERABLE_RE = re.compile(
     r"(?:expected\s+outputs\s+and\s+deliverables|deliverable\s+id|\bD-\d+\b|"
-    r"functional\s+requirements|\bFR-\d+\b|technical\s+requirements|\bTR-\d+\b|"
-    r"terms\s+of\s+reference|scope\s+of\s+work|specific\s+objectives|proposed\s+methodology)",
+    r"\bFR-\d+\b|\bTR-\d+\b|terms\s+of\s+reference|scope\s+of\s+work|"
+    r"specific\s+objectives|proposed\s+methodology)",
     re.IGNORECASE,
 )
 
@@ -106,9 +115,18 @@ def _should_keep_chunk(
     relevance: float,
     boilerplate_score: float,
     relevance_threshold: float,
+    heading_context: str = "",
 ) -> tuple[bool, str]:
     """Decide whether a chunk carries relevant project information or noise/boilerplate."""
-    if _PROCUREMENT_ADMIN_RE.search(text) and not _CORE_TECHNICAL_DELIVERABLE_RE.search(text):
+    combined = f"{heading_context}\n{text}"
+    if _HARD_PROCUREMENT_RE.search(combined) and not re.search(
+        r"(?:expected\s+outputs\s+and\s+deliverables|\bD-\d+\b|\bFR-\d+\b|\bTR-\d+\b)",
+        text,
+        re.IGNORECASE,
+    ):
+        return False, "Tender evaluation rubric, HR staffing table, or payment schedule"
+
+    if _PROCUREMENT_ADMIN_RE.search(combined) and not _CORE_TECHNICAL_DELIVERABLE_RE.search(text):
         return False, "Procurement evaluation, CV qualification, or bid payment boilerplate"
 
     if "[TABLE]" in text or _HIGH_SIGNAL_KEYWORDS_RE.search(text):
@@ -158,7 +176,11 @@ def classify_chunks(
         relevance = float(project_scores[index][ranked[0]])
         boilerplate_score = float(boilerplate_scores[index])
         is_relevant, filter_reason = _should_keep_chunk(
-            chunk["text"], relevance, boilerplate_score, threshold
+            chunk["text"],
+            relevance,
+            boilerplate_score,
+            threshold,
+            heading_context=chunk.get("heading_context", ""),
         )
         results.append(
             {

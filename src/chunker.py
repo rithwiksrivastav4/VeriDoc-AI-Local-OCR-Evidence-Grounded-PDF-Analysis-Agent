@@ -3,21 +3,25 @@
 import re
 
 
-_NUMBERED_HEADING_RE = re.compile(r"^\s*\d+(?:\.\d+)*[.)]?\s+[A-Z][^\n]{2,80}$")
+_NUMBERED_HEADING_RE = re.compile(r"^\s*(?:\d+(?:\.\d+)*|[A-Za-z])[.)]?\s+[A-Z][^\n]{2,80}:?\s*$")
 _KNOWN_HEADING_RE = re.compile(
     r"^(?:project\s+(?:overview|background|objectives?|scope)|scope\s+of\s+work|"
-    r"terms\s+of\s+reference|functional\s+requirements|expected\s+outcomes|"
+    r"terms\s+of\s+reference|functional\s+requirements|technical\s+requirements|"
+    r"expected\s+(?:outcomes|outputs\s+and\s+deliverables)|"
     r"proposed\s+methodology|technical\s+approach|implementation\s+(?:plan|timeline|schedule)|"
-    r"delivery\s+schedule|milestones|key\s+deliverables|additional\s+information)\b[:\s-]*$",
+    r"delivery\s+schedule|milestones|key\s+deliverables|additional\s+information|"
+    r"timeframe|duration\s+of\s+the\s+work|system\s+general\s+technical\s+description|"
+    r"key\s+personnel|supporting\s+personnel|criteria\s+for\s+selection[^\n]*)\b[:\s-]*$",
     re.IGNORECASE,
 )
-
 
 
 def _is_heading(block: str) -> bool:
     """Detect whether a single-line block represents a section heading."""
     stripped = block.strip()
-    if not stripped or "\n" in stripped or stripped.startswith("[TABLE]"):
+    if not stripped or "\n" in stripped or stripped.startswith("[TABLE]") or stripped.startswith("|"):
+        return False
+    if stripped.endswith((";", ".", "]")) and not _KNOWN_HEADING_RE.match(stripped):
         return False
     words = stripped.split()
     if len(words) > 12:
@@ -25,7 +29,7 @@ def _is_heading(block: str) -> bool:
     if _KNOWN_HEADING_RE.match(stripped) or _NUMBERED_HEADING_RE.match(stripped):
         return True
     alpha_chars = [ch for ch in stripped if ch.isalpha()]
-    if len(alpha_chars) >= 4 and stripped == stripped.upper() and not stripped.endswith("."):
+    if len(alpha_chars) >= 4 and stripped == stripped.upper():
         return True
     return False
 

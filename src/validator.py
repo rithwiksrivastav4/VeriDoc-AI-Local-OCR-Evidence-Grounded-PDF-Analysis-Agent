@@ -33,11 +33,13 @@ _DURATION_SHAPE_RE = re.compile(
     re.IGNORECASE,
 )
 _DEADLINE_SHAPE_RE = re.compile(
-    r"(?:\b(?:19|20)\d{2}\b|\b\d{1,4}[-/]\d{1,2}[-/]\d{1,4}\b|"
+    r"(?:\b\d{1,2}\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:19|20)\d{2}\b|"
     r"\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
-    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|"
-    r"\b(?:day|week|month|quarter|phase)\s+\d+(?:\s*(?:and|,|-|to)\s*(?:day|week|month)?\s*\d+)*\b|"
-    r"\bQ[1-4]\s*(?:19|20)?\d{2}\b|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+\d{1,2},?\s+(?:19|20)\d{2}\b|"
+    r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b|\b\d{1,2}[-/]\d{1,2}[-/]\d{2,4}\b|"
+    r"\b(?:day|week|month|quarter)\s+\d+(?:\s*(?:and|,|-|to)\s*(?:day|week|month)?\s*\d+)*\b|"
+    r"\bQ[1-4]\s*(?:19|20)\d{2}\b|"
     r"\b(?:within\s+\d+\s+(?:calendar\s+)?(?:day|days|week|weeks|month|months)|"
     r"upon\s+(?:contract\s+)?(?:signing|award|commencement|completion))\b)",
     re.IGNORECASE,
@@ -171,6 +173,199 @@ def _normalize_date_tokens(text: str) -> set[str]:
             mapped = str(int(mapped))
         tokens.add(mapped)
     return tokens
+
+
+def _backfill_temporal_from_evidence(
+    item,
+    page_text: str,
+    allow_duration_backfill: bool = True,
+    allow_deadline_backfill: bool = True,
+) -> None:
+    """Recover explicit durations, deadlines, and deliverable titles from verified table rows."""
+    search_pool = item.evidence or ""
+    matched_line = ""
+    if page_text:
+        norm_ev = normalize(item.evidence)
+        pipe_ev = _strip_table_pipes(item.evidence)
+        for line in page_text.splitlines():
+            norm_line = normalize(line)
+            if (norm_ev and norm_ev in norm_line) or (pipe_ev and pipe_ev in _strip_table_pipes(line)):
+                matched_line = line
+                search_pool = f"{search_pool} {line}"
+                break
+
+    # Expand bare code activities like "D-05" using the matched table row title.
+    if matched_line and "|" in matched_line and re.match(r"^[A-Z]{1,3}-\d+$", item.activity.strip(), re.IGNORECASE):
+        cells = [c.strip() for c in matched_line.strip().strip("|").split("|") if c.strip()]
+        if len(cells) >= 2 and normalize(cells[0]) == normalize(item.activity):
+            item.activity = f"{cells[0]}: {cells[1]}"
+
+    if allow_duration_backfill and item.duration == "Not specified":
+        dur_match = _DURATION_SHAPE_RE.search(search_pool)
+        if dur_match:
+            item.duration = re.sub(r"\s+", " ", dur_match.group(0)).strip()
+
+    if allow_deadline_backfill and item.deadline == "Not specified":
+        dl_match = _DEADLINE_SHAPE_RE.search(search_pool)
+        if dl_match:
+            candidate = re.sub(r"\s+", " ", dl_match.group(0)).strip()
+            if normalize(candidate) != normalize(item.duration):
+                item.deadline = candidate
+
+
+def recover_missing_schedule_rows(report: ProjectReport, pages: list[dict]) -> ProjectReport:
+    """Recover explicit deliverable/timeline table rows (including continuations) missed by the LLM."""
+    from src.schemas import TimelineItem
+
+    dated_items = [
+        item
+        for item in report.implementation_timeline
+        if item.duration != "Not specified" or item.deadline != "Not specified"
+    ]
+    existing_activities = {normalize(item.activity) for item in dated_items}
+    existing_evidence = {normalize(item.evidence) for item in dated_items}
+    recovered: list[TimelineItem] = []
+    in_schedule_table = False
+
+    for page in pages:
+        page_num = page["page_number"]
+        text = page.get("text", "")
+        for block in re.findall(r"\[TABLE\](.*?)\[/TABLE\]", text, flags=re.DOTALL):
+            rows = [
+                [cell.strip() for cell in line.strip().strip("|").split("|")]
+                for line in block.strip().splitlines()
+                if "|" in line
+            ]
+            if len(rows) < 2:
+                continue
+            header_joined = " ".join(rows[0]).casefold()
+            has_schedule_header = (
+                any(k in header_joined for k in ("timeline", "deadline", "duration", "due date", "submission time"))
+                and any(k in header_joined for k in ("deliverable", "activity", "milestone", "task", "phase"))
+            )
+            has_deliverable_codes = any(re.match(r"^D-\d+$", r[0], re.IGNORECASE) for r in rows if r)
+
+            if not (has_schedule_header or (in_schedule_table and has_deliverable_codes)):
+                in_schedule_table = False
+                continue
+
+            in_schedule_table = True
+            col_map = {cell.casefold(): idx for idx, cell in enumerate(rows[0])}
+            start_idx = 1 if has_schedule_header else 0
+
+            for row in rows[start_idx:]:
+                if len(row) < 2:
+                    continue
+                if has_schedule_header:
+                    act_idx = next(
+                        (idx for name, idx in col_map.items() if any(k in name for k in ("deliverable", "activity", "task", "phase", "milestone")) and "id" not in name),
+                        0,
+                    )
+                    dur_idx = next((idx for name, idx in col_map.items() if "duration" in name), None)
+                    dl_idx = next(
+                        (idx for name, idx in col_map.items() if any(k in name for k in ("timeline", "deadline", "due date", "submission time"))),
+                        len(row) - 1,
+                    )
+                else:
+                    act_idx = 1 if re.match(r"^D-\d+$", row[0], re.IGNORECASE) and len(row) >= 3 else 0
+                    dur_idx = None
+                    dl_idx = len(row) - 1
+
+                if act_idx >= len(row) or dl_idx >= len(row):
+                    continue
+                activity = row[act_idx].strip()
+                norm_act = normalize(activity)
+                if not activity or norm_act in existing_activities:
+                    continue
+                if any(norm_act in ex or ex in norm_act for ex in existing_activities):
+                    continue
+                if any(norm_act in ev for ev in existing_evidence):
+                    continue
+
+                raw_dur = row[dur_idx].strip() if dur_idx is not None and dur_idx < len(row) else "Not specified"
+                raw_dl = row[dl_idx].strip() if dl_idx < len(row) else "Not specified"
+                duration = raw_dur if raw_dur and _DURATION_SHAPE_RE.search(raw_dur) else "Not specified"
+                deadline = raw_dl if raw_dl and _DEADLINE_SHAPE_RE.search(raw_dl) else "Not specified"
+                if duration == "Not specified" and deadline == "Not specified":
+                    continue
+
+                label = f"{row[0].strip()}: {activity}" if re.match(r"^D-\d+$", row[0], re.IGNORECASE) and act_idx != 0 else activity
+                row_evidence = "| " + " | ".join(row) + " |"
+                existing_activities.add(norm_act)
+                existing_activities.add(normalize(label))
+                recovered.append(
+                    TimelineItem(
+                        activity=label,
+                        duration=duration,
+                        deadline=deadline,
+                        source_page=page_num,
+                        evidence=row_evidence,
+                    )
+                )
+
+    # ── Post-pass: derive implicit durations from consecutive "Day N" deadlines ──
+    # When the PDF's deliverable table has only a Timeline/Day-N column (no Duration
+    # column), every recovered row lands with duration="Not specified". Compute each
+    # row's duration as the gap between its Day N and the previous row's Day N,
+    # treating Day 0 as the contract start. The result is deterministic and grounded
+    # (it comes directly from the Day N values extracted from the PDF table).
+    _day_re = re.compile(r"\bDay\s+(\d+)\b", re.IGNORECASE)
+
+    def _extract_day(item) -> int | None:
+        m = _day_re.search(item.deadline or "")
+        return int(m.group(1)) if m else None
+
+    if recovered:
+        # Sort newly recovered rows by Day N so the duration calculation is correct.
+        def _sort_key(item):
+            d = _extract_day(item)
+            return d if d is not None else 9999
+
+        recovered.sort(key=_sort_key)
+        prev_day = 0
+        for item in recovered:
+            if item.duration == "Not specified":
+                current_day = _extract_day(item)
+                if current_day is not None and current_day > prev_day:
+                    gap = current_day - prev_day
+                    item.duration = f"{gap} day{'s' if gap != 1 else ''}"
+                    prev_day = current_day
+                elif current_day is not None:
+                    # Shouldn't happen in a well-ordered table, but guard anyway.
+                    prev_day = current_day
+            else:
+                # Row already has a duration from the PDF; update baseline.
+                current_day = _extract_day(item)
+                if current_day is not None:
+                    prev_day = current_day
+
+    # Also back-fill any existing (LLM-extracted) timeline rows that have a Day N
+    # deadline but still show "Not specified" duration, using the same approach.
+    # Sort all timeline items that have Day N deadlines and fill gaps sequentially.
+    all_items = report.implementation_timeline + (recovered or [])
+    # Build a combined sorted list of items that have Day N deadlines for the gap pass.
+    day_items = [(item, _extract_day(item)) for item in all_items if _extract_day(item) is not None]
+    if day_items:
+        day_items.sort(key=lambda x: x[1])
+        prev_day = 0
+        for item, day_n in day_items:
+            if item.duration == "Not specified" and day_n > prev_day:
+                gap = day_n - prev_day
+                item.duration = f"{gap} day{'s' if gap != 1 else ''}"
+            prev_day = day_n
+
+    if recovered:
+        report.implementation_timeline.extend(recovered)
+        if any(
+            item.duration != "Not specified" or item.deadline != "Not specified"
+            for item in report.implementation_timeline
+        ):
+            report.implementation_timeline = [
+                item
+                for item in report.implementation_timeline
+                if item.duration != "Not specified" or item.deadline != "Not specified"
+            ]
+    return report
 
 
 def _value_supported_in_evidence(
@@ -424,6 +619,8 @@ def validate_report(
             filtered_tender_deadlines += 1
             continue
 
+        orig_dur_missing = item.duration == "Not specified"
+        orig_dl_missing = item.deadline == "Not specified"
         for field in ("duration", "deadline"):
             value = getattr(item, field)
             if value == "Not specified":
@@ -438,6 +635,12 @@ def validate_report(
                 setattr(item, field, "Not specified")
                 reset_temporal_fields += 1
 
+        _backfill_temporal_from_evidence(
+            item,
+            page_text,
+            allow_duration_backfill=orig_dur_missing,
+            allow_deadline_backfill=orig_dl_missing,
+        )
         verified_timeline.append(item)
 
     if any(
@@ -551,17 +754,22 @@ def validate_consolidated_summaries(
     ):
         result["project_overview"] = overview_text
 
+    seen_across_sections: set[str] = set()
     for field in (
         "scope_of_work",
         "project_objectives",
         "proposed_methodology",
         "additional_information",
     ):
-        if not getattr(verified_report, field):
+        verified_items = getattr(verified_report, field)
+        if not verified_items:
             continue
         seen_bullets: set[str] = set()
         bullets: list[str] = []
-        for raw_line in getattr(summaries, field, []):
+        raw_summary_lines = getattr(summaries, field, [])
+        duplicate_hits = 0
+
+        for raw_line in raw_summary_lines:
             line = (raw_line or "").strip()
             norm_line = normalize(line)
             if (
@@ -571,9 +779,24 @@ def validate_consolidated_summaries(
                 or norm_line in seen_bullets
             ):
                 continue
+            if norm_line in seen_across_sections:
+                duplicate_hits += 1
+                continue
             seen_bullets.add(norm_line)
             bullets.append(line)
+
+        # If the consolidation LLM copy-pasted another section's bullets, fall back to this section's own unique verified facts.
+        if not bullets and duplicate_hits > 0:
+            for fact in verified_items:
+                norm_fact = normalize(fact.content)
+                if norm_fact and norm_fact not in seen_bullets and norm_fact not in seen_across_sections:
+                    seen_bullets.add(norm_fact)
+                    bullets.append(fact.content.strip())
+                    if len(bullets) >= 8:
+                        break
+
         if bullets:
+            seen_across_sections.update(seen_bullets)
             result[field] = "\n".join(bullets)
 
     return result
